@@ -1,0 +1,107 @@
+name: Rollback ECS Fargate Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: 'Commit SHA (7-40 hex chars) whose ECR image (sha-<sha>) you want to roll back to'
+        required: true
+        type: string
+      reason:
+        description: 'Incident or audit reason for the rollback'
+        required: false
+        type: string
+        default: 'Manual ECS rollback via GitHub Actions'
+      dry_run:
+        description: 'Verify ECR image and current ECS task definition without updating the service'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-ecs-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # Required for AWS OIDC authentication
+
+jobs:
+  rollback:
+    name: Rollback ECS Fargate Service (OIDC)
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Validate SHA format
+        run: |
+          if ! [[ "${{ inputs.target_sha }}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "Error: target_sha must be a 7-40 character git commit SHA."
+            exit 1
+          fi
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Verify target ECR image exists
+        id: verify-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+          IMAGE_TAG: sha-${{ inputs.target_sha }}
+        run: |
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          aws ecr describe-images \
+            --repository-name "${ECR_REPOSITORY}" \
+            --image-ids "imageTag=${IMAGE_TAG}" >/dev/null
+          echo "Verified ECR image: ${IMAGE_URI}"
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+
+      - name: Download current ECS task definition
+        env:
+          ECS_CLUSTER: ${{ secrets.ECS_CLUSTER_NAME }}
+          ECS_SERVICE: ${{ secrets.ECS_SERVICE_NAME }}
+        run: |
+          TASK_DEF_ARN=$(aws ecs describe-services \
+            --cluster "${ECS_CLUSTER}" \
+            --services "${ECS_SERVICE}" \
+            --query "services[0].taskDefinition" \
+            --output text)
+
+          aws ecs describe-task-definition \
+            --task-definition "${TASK_DEF_ARN}" \
+            --query "taskDefinition.{family:family,taskRoleArn:taskRoleArn,executionRoleArn:executionRoleArn,networkMode:networkMode,containerDefinitions:containerDefinitions,volumes:volumes,placementConstraints:placementConstraints,requiresCompatibilities:requiresCompatibilities,cpu:cpu,memory:memory,runtimePlatform:runtimePlatform}" \
+            > task-definition.json
+
+      - name: Render rollback task definition
+        id: render-task-def
+        env:
+          IMAGE_URI: ${{ steps.verify-image.outputs.image_uri }}
+          CONTAINER_NAME: ${{ vars.ECS_CONTAINER_NAME || 'api' }}
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ env.IMAGE_URI }}
+
+      - name: Dry-run summary
+        if: inputs.dry_run == true
+        run: |
+          echo "Dry run complete. Would deploy ${{ steps.verify-image.outputs.image_uri }} to service ${{ secrets.ECS_SERVICE_NAME }} in cluster ${{ secrets.ECS_CLUSTER_NAME }}."
+          echo "Reason: ${{ inputs.reason }}"
+
+      - name: Deploy rollback task definition to ECS Fargate
+        if: inputs.dry_run == false
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-task-def.outputs.task-definition }}
+          service: ${{ secrets.ECS_SERVICE_NAME }}
+          cluster: ${{ secrets.ECS_CLUSTER_NAME }}
+          wait-for-service-stability: true
